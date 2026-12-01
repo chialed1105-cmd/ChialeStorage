@@ -1,11 +1,11 @@
 name: Publish AI Music PRD
 
-# 更新 PRD 后，将构建好的公开 index.html 提交到 main 根目录。
+# 更新 PRD 后，将版本化 HTML 成品提交到 main 根目录。
 # GitHub Pages 由本流程部署。没有内容变化时也可手动重试部署。
 on:
   push:
     branches: [main]
-    paths: [index.html]
+    paths: ['ai-music-prd-v*.html']
   workflow_dispatch:
 
 permissions: {}
@@ -50,12 +50,19 @@ jobs:
                   if (tag == 'script' and a.get('src')) or (tag == 'link' and a.get('rel') == 'stylesheet'):
                       self.external.append(tag)
 
-          data = Path('index.html').read_bytes()
+          releases = []
+          for path in Path('.').glob('ai-music-prd-v*.html'):
+              match = re.fullmatch(r'ai-music-prd-(v([0-9]+(?:\.[0-9]+)+))\.html', path.name)
+              if match:
+                  releases.append((tuple(map(int, match[2].split('.'))), match[1], path))
+          selected = max(releases) if releases else None
+          data = (selected[2] if selected else Path('index.html')).read_bytes()
           html = data.decode('utf-8')
           version = re.search(r'需求稿\s+(v[0-9]+(?:\.[0-9]+)+)', html)
           doc = Document()
           doc.feed(html)
           assert version, 'Missing PRD version'
+          assert not selected or selected[1] == version[1], 'Filename and document version differ'
           assert {'MUS-02', 'MUS-04', 'figure-report-player-menu'} <= doc.ids, 'Missing PRD anchors'
           assert doc.images and all(src.startswith('data:image/') for src in doc.images), 'Images must be embedded'
           assert not doc.external, 'Styles and scripts must be embedded'
