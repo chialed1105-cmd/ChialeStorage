@@ -1,0 +1,145 @@
+name: Publish AI Music PRD
+
+# 发布源是 AI 音乐 PRD 正式构建。生成并验收后，使用本工作流同步到同事的公开地址。
+# 运行时填写本次需求稿版本。GitHub Pages 地址和章节锚点保持稳定。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '已确认的需求稿版本，例如 v0.22'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Collect and validate the published PRD
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          from html.parser import HTMLParser
+          from pathlib import Path, PurePosixPath
+          from urllib.parse import urlsplit
+          from urllib.request import urlopen
+          import os
+          import re
+
+          origin = 'https://ai-music-mvp-prd.matchetabab.chatgpt.site'
+          version = os.environ['EXPECTED_VERSION'].strip()
+          if not re.fullmatch(r'v[0-9]+(?:\.[0-9]+)+', version):
+              raise SystemExit('Enter the exact PRD version, such as v0.22')
+
+          class Document(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.files = set()
+                  self.ids = set()
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if a.get('id'):
+                      self.ids.add(a['id'])
+                  ref = a.get('src') if tag in ('img', 'script') else a.get('href') if tag in ('link', 'a') else None
+                  if not ref:
+                      return
+                  url = urlsplit(ref)
+                  if url.scheme or url.netloc or not url.path:
+                      return
+                  path = PurePosixPath(url.path)
+                  if path.is_absolute() or '..' in path.parts:
+                      raise ValueError(f'Unsupported local PRD path: {ref}')
+                  self.files.add(path.as_posix())
+
+          def download(path):
+              with urlopen(f'{origin}/{path}', timeout=35) as reply:
+                  if urlsplit(reply.url).netloc != urlsplit(origin).netloc:
+                      raise ValueError('Unexpected PRD source redirect')
+                  data = reply.read()
+                  if not data:
+                      raise ValueError(f'Empty PRD file: {path}')
+                  return data
+
+          html = download('')
+          content = html.decode('utf-8')
+          if not re.search(r'需求稿\s+' + re.escape(version) + r'(?![0-9.])', content):
+              raise SystemExit('The published source does not match the requested PRD version')
+          doc = Document()
+          doc.feed(content)
+          if not {'MUS-02', 'MUS-04', 'figure-report-player-menu'}.issubset(doc.ids):
+              raise SystemExit('Missing expected PRD sections')
+          if doc.files:
+              allowed = {'.css', '.js', '.md', '.png', '.jpg', '.jpeg', '.webp', '.svg', '.ico', '.woff2'}
+              for name in doc.files:
+                  if PurePosixPath(name).suffix not in allowed:
+                      raise ValueError(f'Unexpected PRD asset: {name}')
+          out = Path('_site')
+          out.mkdir()
+          (out / 'index.html').write_bytes(html)
+          def save(name):
+              target = out / name
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_bytes(download(name))
+          with ThreadPoolExecutor(max_workers=6) as pool:
+              list(pool.map(save, sorted(doc.files)))
+          if download('') != html:
+              raise SystemExit('Source changed during the snapshot; run again against the intended version')
+          print(f'Validated {version} and {len(doc.files)} assets')
+          PY
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Verify public PRD
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import time
+          from urllib.request import urlopen
+          url = 'https://chialed1105-cmd.github.io/ChialeStorage/'
+          version = os.environ['EXPECTED_VERSION'].strip()
+          def read(address):
+              with urlopen(address, timeout=15) as response:
+                  return response.read()
+          for attempt in range(12):
+              try:
+                  bust = '?verify=' + str(time.time_ns())
+                  page = read(url + bust).decode('utf-8')
+                  image = read(url + 'assets/report-player-menu.png' + bust)
+                  if (re.search(r'需求稿\s+' + re.escape(version) + r'(?![0-9.])', page)
+                      and all(f'id="{anchor}"' in page for anchor in ('MUS-02', 'MUS-04', 'figure-report-player-menu'))
+                      and image.startswith(bytes.fromhex('89504e470d0a1a0a'))):
+                      print(f'Public PRD {version} verified at {url}#MUS-04')
+                      break
+              except (OSError, UnicodeError) as error:
+                  print(error)
+              time.sleep(5)
+          else:
+              raise SystemExit('GitHub Pages deployment could not be publicly verified')
+          PY
