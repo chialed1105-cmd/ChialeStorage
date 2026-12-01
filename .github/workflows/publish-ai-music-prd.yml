@@ -1,5 +1,113 @@
 name: Publish AI Music PRD
 
+# 更新 PRD 后，将构建好的公开 index.html 提交到 main 根目录。
+# GitHub Pages 由本流程部署。没有内容变化时也可手动重试部署。
+on:
+  push:
+    branches: [main]
+    paths: [index.html]
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.check.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate the public PRD and prepare Pages artifact
+        id: check
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import re
+          from html.parser import HTMLParser
+          from pathlib import Path
+
+          class Document(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.ids = set()
+                  self.images = []
+                  self.external = []
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if a.get('id'):
+                      self.ids.add(a['id'])
+                  if tag == 'img' and a.get('src'):
+                      self.images.append(a['src'])
+                  if (tag == 'script' and a.get('src')) or (tag == 'link' and a.get('rel') == 'stylesheet'):
+                      self.external.append(tag)
+
+          data = Path('index.html').read_bytes()
+          html = data.decode('utf-8')
+          version = re.search(r'需求稿\s+(v[0-9]+(?:\.[0-9]+)+)', html)
+          doc = Document()
+          doc.feed(html)
+          assert version, 'Missing PRD version'
+          assert {'MUS-02', 'MUS-04', 'figure-report-player-menu'} <= doc.ids, 'Missing PRD anchors'
+          assert doc.images and all(src.startswith('data:image/') for src in doc.images), 'Images must be embedded'
+          assert not doc.external, 'Styles and scripts must be embedded'
+          out = Path('_site')
+          out.mkdir()
+          (out / 'index.html').write_bytes(data)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('sha256=' + hashlib.sha256(data).hexdigest(), file=output)
+          print(f'Validated {version[1]}, {len(doc.images)} screenshots, and key anchors')
+          PY
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Verify the anonymous public URL returns the deployed PRD
+        env:
+          EXPECTED_SHA: ${{ needs.build.outputs.sha256 }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import time
+          from urllib.request import urlopen
+          url = 'https://chialed1105-cmd.github.io/ChialeStorage/'
+          for attempt in range(12):
+              try:
+                  with urlopen(url + '?verify=' + str(time.time_ns()), timeout=15) as page:
+                      if hashlib.sha256(page.read()).hexdigest() == os.environ['EXPECTED_SHA']:
+                          print(f'Public PRD verified at {url}#MUS-04')
+                          break
+              except OSError as error:
+                  print(error)
+              time.sleep(5)
+          else:
+              raise SystemExit('Public URL did not return the expected release')
+          PY
+name: Publish AI Music PRD
+
 # 发布源是 AI 音乐 PRD 正式构建。生成并验收后，使用本工作流同步到同事的公开地址。
 # 运行时填写本次需求稿版本。GitHub Pages 地址和章节锚点保持稳定。
 on:
